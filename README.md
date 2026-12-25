@@ -8,7 +8,7 @@ A compact C++20 project built around a fixed-capacity, lock-free single-producer
 - **False-sharing switch**: `head_` and `tail_` are `alignas(64)` by default; compile with `-DRING_BUFFER_CACHE_LINE_BYTES=0` to deliberately put them on the same cache line and compare.
 - **Portfolio PnL consumer** (`include/Portfolio.h`, `include/Position.h`, `include/PortfolioPnlConsumer.h`): market ticks flow through the ring buffer to a consumer that turns them into mark-to-market value and unrealised PnL snapshots.
 - **Tests** (`tests/`): GoogleTest coverage for FIFO ordering, full/empty behavior, wrapping, non-trivial/move-only types, a 10-million-tick SPSC stress test, and the PnL consumer (24 tests total).
-- **Benchmarks** (`benchmarks/`, `scripts/`): throughput and p50/p99/p99.9/max latency for the padded ring, unpadded ring, blocking mutex queue, and spin-wait mutex queue.
+- **Benchmarks** (`benchmarks/`, `scripts/`): throughput and p50/p99/p99.9/max **end-to-end queue-residence latency** (see the methodology caveats under [Benchmarks](#benchmarks) — this is not per-operation push/pop latency) for the padded ring, unpadded ring, blocking mutex queue, and spin-wait mutex queue.
 - **Cross-language harness** (`harness/java/`, `harness/python/`, `scripts/compare_languages.py`): the same producer/consumer protocol in C++, Java, and Python.
 
 ## Repository map
@@ -131,9 +131,12 @@ Threads were **not CPU-pinned**, and the machine was a normal desktop session ra
 
 ### Protocol
 
-- Capacity is `1024`, with one producer thread and one consumer thread (2 threads total).
-- **Throughput phase**: `N` messages with a sequence-number payload and no timestamps; elapsed time is from the start gate until the consumer receives the last message.
-- **Latency phase**: `N` messages with a producer timestamp; the consumer records `consume_time - produce_time` for every message. This includes queueing/backlog and OS scheduling time under continuous load. Percentiles use sorted samples (nearest-rank).
+- Capacity is `1024`, with one producer thread and one consumer thread (2 threads total). The producer is **unthrottled** in both phases: it pushes as fast as it can and spin-retries while the queue is full, so the pipeline runs saturated and the producer can be up to a full queue (1,024 messages) ahead of the consumer.
+- **Throughput and latency are measured in separate runs**, then combined into one row per trial. The throughput column and the latency percentiles in the same row therefore do **not** come from the same execution and are not directly comparable as if they did — e.g. you cannot divide one by the other, or expect the variant with the highest throughput in its throughput run to also show the lowest percentiles in its (different) latency run.
+- **Throughput phase**: `N` messages with a plain `uint64_t` sequence-number payload and no timestamps; elapsed time is from the start gate until the consumer receives the last message.
+- **Latency phase (queue-residence latency)**: `N` `TimedMessage`s. The producer stamps `produced_ns` **before** its `tryPush` retry loop, and the consumer stamps the time **after** popping, recording `consume_time - produced_ns` for every message. That interval is the message's whole end-to-end residence time: time spent spin-waiting in the producer while the ring is full, time queued behind up to 1,023 earlier messages, plus OS scheduling/preemption. It is **not** the latency of a single `push()`/`pop()` operation, which is orders of magnitude smaller and is not measured here. Percentiles use sorted samples (nearest-rank).
+
+> **How to read the latency columns.** Because the producer is unthrottled and saturates a 1,024-slot queue, residence time is dominated by backlog, not by the cost of one atomic operation. A p50 of ~87 µs (unpadded) means the median message waited behind a deep backlog / coherence stalls for that long before being consumed; a p50 of ~0.6–0.9 µs (padded) means the consumer typically kept up and the queue stayed shallow. Likewise a p99 around 189 µs reflects queueing plus scheduling on an unpinned laptop, not a ~189 µs push/pop. To measure per-operation latency instead, the producer would need to be rate-limited (or use a ping-pong / empty-queue protocol) so each message is consumed before the next is produced; that is a different experiment from the saturated one reported here.
 - A warmup runs before measured trials; each trial creates fresh threads and fresh storage.
 - Ring buffer loop uses `pause`/`yield` spin backoff. `mutex_blocking` is `std::mutex` + two `std::condition_variable`s over fixed storage. `mutex_spin` uses the same fixed storage with `std::mutex::try_lock` + backoff, as a fairness control against the spinning ring.
 
@@ -141,7 +144,7 @@ Threads were **not CPU-pinned**, and the machine was a normal desktop session ra
 
 Median across 7 interleaved trials of 5,000,000 messages each (warmup 500,000 messages). Raw rows: `results/cpp_benchmarks.csv`.
 
-| Language | Implementation | Trials | Throughput (M msg/s) | p50 (µs) | p99 (µs) | p99.9 (µs) |
+| Language | Implementation | Trials | Throughput (M msg/s) | p50 queue-residence (µs) | p99 queue-residence (µs) | p99.9 queue-residence (µs) |
 |---|---|---:|---:|---:|---:|---:|
 | cpp | ring_unpadded | 7 | 52.78 | 85.84 | 261.51 | 853.76 |
 | cpp | ring_padded | 7 | 44.71 | 0.85 | 188.21 | 652.21 |
@@ -159,15 +162,16 @@ The C++ script runs each trial in a fresh process and alternates the variant ord
 
 **What the experiment shows on this host:**
 
-- **False sharing is a latency problem here, not just a throughput one.** With padding, median latency is **0.85 µs vs 85.84 µs** unpadded (~101× worse without padding), p99 is **188 µs vs 262 µs** (~1.4×), and p99.9 is **652 µs vs 854 µs** (~1.3×). Interestingly, aggregate throughput did **not** drop when padding was removed in this run (52.78 vs 44.71 M msg/s, ~18% higher for the unpadded build). A saturated SPSC pipeline can stay high-throughput while individual messages queue behind coherence stalls (the unpadded p50 exposes that backlog), so do not judge false sharing from throughput alone. Rerun pinned/isolated to characterize the throughput effect on server hardware.
-- **Padded ring vs mutex queues.** The padded ring delivers **44.71 M msg/s**, about **9.6×** the spin mutex (4.66 M) and **11.6×** the blocking mutex (3.85 M). Median latency is **0.85 µs** vs **84.83 µs** (spin) and **139.31 µs** (blocking); p99 is **188 µs** vs **611 µs** and **693 µs**.
-- **Tail caveat.** p99/p99.9 on this unpinned laptop are heavily influenced by OS preemption and background load (as the high padded p99.9 shows), so treat the tail values as loaded end-to-end indicators, not an atomic-instruction floor. The p50 ordering and the throughput gap were stable across the recorded run.
+- **Padding shows up in queue-residence p50, not as a guaranteed throughput win.** With padding, median queue-residence latency is **0.85 µs vs 85.84 µs** unpadded (~101× worse without padding), p99 residence is **188 µs vs 262 µs** (~1.4×), and p99.9 residence is **652 µs vs 854 µs** (~1.3×). Read that as: in the padded latency run the consumer usually kept up and messages did not sit in a deep backlog, whereas in the unpadded latency run the median message waited behind one. It does **not** mean a single padded `push`/`pop` takes 0.85 µs or an unpadded one 85.84 µs.
+- **Why unpadded throughput can still be higher (52.78 vs 44.71 M msg/s, ~18%).** Throughput and latency come from separate runs (see Protocol), on an unpinned 2-core laptop where thread placement, frequency scaling, cache state, and background load vary between runs. A saturated pipeline can also sustain high aggregate throughput while individual messages queue for a long time — throughput counts completions per second, residence time measures how long each message waited — so the two columns can legitimately move in opposite directions. The honest claim from this data is therefore narrow: **padding dramatically reduced median queue residence under saturation on this host; it did not reliably increase saturated throughput here, and no throughput advantage should be inferred from these runs.** Characterising any throughput effect needs CPU pinning, an isolated host, and ideally a rate-limited (non-saturating) latency protocol as well.
+- **Padded ring vs mutex queues.** The padded ring delivers **44.71 M msg/s** in its throughput run, about **9.6×** the spin mutex (4.66 M) and **11.6×** the blocking mutex (3.85 M). Median queue-residence latency in the separate latency run is **0.85 µs** vs **84.83 µs** (spin) and **139.31 µs** (blocking); p99 residence is **188 µs** vs **611 µs** and **693 µs**.
+- **Tail caveat.** p99/p99.9 residence on this unpinned laptop is heavily influenced by backlog depth, OS preemption, and background load (as the high padded p99.9 shows), so treat the tail values as loaded end-to-end indicators, not an atomic-instruction floor. All numbers are host-specific.
 
 ### Cross-language comparison
 
 Median across 3 trials of 1,000,000 messages each (warmup 100,000 messages). Raw rows: `results/language_comparison.csv`.
 
-| Language | Implementation | Trials | Throughput (M msg/s) | p50 (µs) | p99 (µs) | p99.9 (µs) |
+| Language | Implementation | Trials | Throughput (M msg/s) | p50 queue-residence (µs) | p99 queue-residence (µs) | p99.9 queue-residence (µs) |
 |---|---|---:|---:|---:|---:|---:|
 | cpp | ring_unpadded | 3 | 65.00 | 87.00 | 236.64 | 640.99 |
 | cpp | ring_padded | 3 | 54.94 | 0.57 | 189.41 | 567.46 |
@@ -194,11 +198,11 @@ The Python row measures the language/runtime's lock-based queue path, not an imp
 
 **What the comparison shows on this host:**
 
-- **C++ padded ring vs Java ring:** 54.94 vs 26.53 M msg/s (~2.1×) and p50 0.57 µs vs 65.23 µs; p99 is 189 µs vs 355 µs.
-- **Mutex paths:** C++ blocking 4.16 M msg/s (p50 138 µs), C++ spin 4.18 M (p50 87 µs), Java `ReentrantLock` 5.82 M (p50 84 µs), and Python `queue.Queue` 0.10 M (p50 3,417 µs).
-- **Python is a language baseline, not a ring-buffer port:** pure Python has no lock-free primitive here and the GIL serializes bytecode, so Python's mutex queue is far behind the native implementations (p50 ~3.4 ms, p99 ~7.5 ms).
-- **Unpadded C++ in this sweep:** again higher throughput (65.00 vs 54.94 M msg/s) while p50 was far worse (87 µs vs 0.57 µs), consistent with the interleaved C++ experiment above.
-- **Not a rigorous language shootout:** this is an unpinned laptop, each Java implementation ran in its own JVM with a short 100k-message warmup, and Python is GIL-bound. Use the table for order-of-magnitude intuition, not exact ratios.
+- **C++ padded ring vs Java ring:** 54.94 vs 26.53 M msg/s (~2.1×) in the throughput runs and median queue-residence p50 0.57 µs vs 65.23 µs in the separate latency runs; p99 residence is 189 µs vs 355 µs. The p50 gap mostly says the C++ consumer kept the queue shallow under saturation while the Java consumer let a backlog build — it is not a per-operation latency ratio.
+- **Mutex paths:** C++ blocking 4.16 M msg/s (p50 residence 138 µs), C++ spin 4.18 M (p50 residence 87 µs), Java `ReentrantLock` 5.82 M (p50 residence 84 µs), and Python `queue.Queue` 0.10 M (p50 residence 3,417 µs).
+- **Python is a language baseline, not a ring-buffer port:** pure Python has no lock-free primitive here and the GIL serializes bytecode, so Python's mutex queue is far behind the native implementations (p50 residence ~3.4 ms, p99 residence ~7.5 ms).
+- **Unpadded C++ in this sweep:** again higher throughput (65.00 vs 54.94 M msg/s) while median queue residence was far worse (87 µs vs 0.57 µs), consistent with the interleaved C++ experiment above. As explained there, throughput and residence are measured in separate, unpinned runs of a saturated pipeline, so this is not a contradiction and not evidence that removing padding makes the ring "faster" in any per-operation sense.
+- **Not a rigorous language shootout:** this is an unpinned laptop, throughput/latency are separate runs, each Java implementation ran in its own JVM with a short 100k-message warmup, and Python is GIL-bound. Numbers are host-specific; use the table for order-of-magnitude intuition, not exact ratios.
 
 ## API summary
 
@@ -227,4 +231,4 @@ public:
 - Capacity is a compile-time constant. `T` must be default-constructible because storage is `std::array<T, Capacity>`; `pop()` moves values out.
 - `clear()` is not synchronized with active producers/consumers and should only be called while the buffer is quiescent.
 - `empty()`, `full()`, and `size()` are approximate snapshots while the other thread is active.
-- The benchmarks are microbenchmarks on a laptop-class CPU without pinning or real-time scheduling. Tail percentiles include OS preemption; treat them as an end-to-end loaded-path indicator, not a hardware limit.
+- The benchmarks are microbenchmarks on a laptop-class CPU without pinning or real-time scheduling. Throughput and queue-residence latency are measured in separate runs with an unthrottled, saturating producer, so latency percentiles include producer spin-waiting, backlog behind up to 1,024 queued messages, and OS preemption. Treat them as an end-to-end loaded-path indicator, not per-operation push/pop latency or a hardware limit. A rate-limited or ping-pong protocol on a pinned, isolated host would be needed for per-operation latency figures.
