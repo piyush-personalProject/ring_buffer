@@ -1,4 +1,7 @@
 import java.lang.invoke.MethodHandles;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import jdk.internal.vm.annotation.Contended;
 import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.Locale;
@@ -14,7 +17,7 @@ import java.util.concurrent.locks.ReentrantLock;
  *   2. latency phase:    N messages, payload = System.nanoTime() timestamp
  *   3. warmup once, then --trials measured trials per implementation
  *
- * Run one implementation per JVM (--impl ring or --impl mutex) for monomorphic
+ * Run one implementation per JVM (--impl ring, ring_contended_cached, ring_offheap_cached or mutex) for monomorphic
  * call sites and the cleanest JIT profile.
  */
 public final class RingBufferBench {
@@ -77,6 +80,122 @@ public final class RingBufferBench {
         }
     }
 
+
+    /** Sequence object padded by the JVM with @Contended (needs -XX:-RestrictContended). */
+    static final class Sequence {
+        @Contended
+        volatile long value;
+    }
+
+    /**
+     * Improved Java SPSC ring: @Contended head/tail sequences, cached opposite
+     * index on each side, primitive long[] storage. Producer only reloads head
+     * when the ring appears full from its cache; consumer only reloads tail
+     * when the ring appears empty from its cache. This cuts acquire loads and
+     * coherence traffic in the common case.
+     */
+    static final class ContendedCachedRingBuffer implements LongQueue {
+        private static final VarHandle VALUE;
+        static {
+            try {
+                VALUE = MethodHandles.lookup().findVarHandle(Sequence.class, "value", long.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+        private final long[] data;
+        private final int mask;
+        private final Sequence head = new Sequence();
+        private final Sequence tail = new Sequence();
+        private long producerTail;
+        private long cachedHead;
+        private long consumerHead;
+        private long cachedTail;
+
+        ContendedCachedRingBuffer(int capacity) {
+            if (Integer.bitCount(capacity) != 1) throw new IllegalArgumentException("capacity must be a power of two");
+            data = new long[capacity];
+            mask = capacity - 1;
+        }
+        @Override public boolean tryPush(long value) {
+            long tailLocal = producerTail;
+            if (tailLocal - cachedHead >= data.length) {
+                cachedHead = (long) VALUE.getAcquire(head);
+                if (tailLocal - cachedHead >= data.length) return false;
+            }
+            data[(int) (tailLocal & mask)] = value;
+            producerTail = tailLocal + 1;
+            VALUE.setRelease(tail, tailLocal + 1);
+            return true;
+        }
+        @Override public boolean tryPop(LongBox out) {
+            long headLocal = consumerHead;
+            if (headLocal == cachedTail) {
+                cachedTail = (long) VALUE.getAcquire(tail);
+                if (headLocal == cachedTail) return false;
+            }
+            out.value = data[(int) (headLocal & mask)];
+            consumerHead = headLocal + 1;
+            VALUE.setRelease(head, headLocal + 1);
+            return true;
+        }
+    }
+
+    /**
+     * Off-heap variant: payload slots in a direct ByteBuffer, @Contended
+     * sequences, cached opposite index. VarHandle byte-buffer view gives
+     * acquire/release access to off-heap longs without Unsafe.
+     */
+    static final class OffHeapCachedRingBuffer implements LongQueue {
+        private static final VarHandle VALUE;
+        private static final VarHandle LONGS = MethodHandles.byteBufferViewVarHandle(long[].class, ByteOrder.nativeOrder());
+        static {
+            try {
+                VALUE = MethodHandles.lookup().findVarHandle(Sequence.class, "value", long.class);
+            } catch (ReflectiveOperationException e) {
+                throw new ExceptionInInitializerError(e);
+            }
+        }
+        private final ByteBuffer data;
+        private final int capacity;
+        private final int mask;
+        private final Sequence head = new Sequence();
+        private final Sequence tail = new Sequence();
+        private long producerTail;
+        private long cachedHead;
+        private long consumerHead;
+        private long cachedTail;
+
+        OffHeapCachedRingBuffer(int capacity) {
+            if (Integer.bitCount(capacity) != 1) throw new IllegalArgumentException("capacity must be a power of two");
+            this.capacity = capacity;
+            this.mask = capacity - 1;
+            this.data = ByteBuffer.allocateDirect(capacity * Long.BYTES).order(ByteOrder.nativeOrder());
+        }
+        @Override public boolean tryPush(long value) {
+            long tailLocal = producerTail;
+            if (tailLocal - cachedHead >= capacity) {
+                cachedHead = (long) VALUE.getAcquire(head);
+                if (tailLocal - cachedHead >= capacity) return false;
+            }
+            LONGS.setRelease(data, (int) ((tailLocal & mask) * Long.BYTES), value);
+            producerTail = tailLocal + 1;
+            VALUE.setRelease(tail, tailLocal + 1);
+            return true;
+        }
+        @Override public boolean tryPop(LongBox out) {
+            long headLocal = consumerHead;
+            if (headLocal == cachedTail) {
+                cachedTail = (long) VALUE.getAcquire(tail);
+                if (headLocal == cachedTail) return false;
+            }
+            out.value = (long) LONGS.getAcquire(data, (int) ((headLocal & mask) * Long.BYTES));
+            consumerHead = headLocal + 1;
+            VALUE.setRelease(head, headLocal + 1);
+            return true;
+        }
+    }
+
     /** Standard blocking queue: ReentrantLock + two Conditions over fixed storage. */
     static final class MutexQueue implements LongQueue {
         private final ReentrantLock lock = new ReentrantLock();
@@ -129,6 +248,8 @@ public final class RingBufferBench {
     private static LongQueue newQueue(String implementation) {
         return switch (implementation) {
             case "ring" -> new SpscRingBuffer(CAPACITY);
+            case "ring_contended_cached" -> new ContendedCachedRingBuffer(CAPACITY);
+            case "ring_offheap_cached" -> new OffHeapCachedRingBuffer(CAPACITY);
             case "mutex" -> new MutexQueue();
             default -> throw new IllegalArgumentException("unknown implementation: " + implementation);
         };
@@ -257,7 +378,7 @@ public final class RingBufferBench {
             runLatency(newQueue(implementation), warmup);
         }
 
-        final String label = implementation.equals("ring") ? "ring_padded" : "mutex";
+        final String label = implementation.equals("ring") ? "ring_padded" : implementation;
         for (int trial = 1; trial <= trials; ++trial) {
             final ThroughputResult throughput =
                     runThroughput(newQueue(implementation), messages);
@@ -282,7 +403,7 @@ public final class RingBufferBench {
     private static void usage(String program) {
         System.out.printf(
                 "Usage: %s [--messages N] [--warmup N] [--trials N] "
-                        + "[--impl all|ring|mutex]%n",
+                        + "[--impl all|ring|ring_contended_cached|ring_offheap_cached|mutex]%n",
                 program);
     }
 
@@ -335,6 +456,8 @@ public final class RingBufferBench {
                     implementation = args[i];
                     if (!implementation.equals("all")
                             && !implementation.equals("ring")
+                            && !implementation.equals("ring_contended_cached")
+                            && !implementation.equals("ring_offheap_cached")
                             && !implementation.equals("mutex")) {
                         throw new IllegalArgumentException(
                                 "Unknown --impl value: " + implementation);
@@ -349,6 +472,12 @@ public final class RingBufferBench {
                         + "p50_ns,p99_ns,p999_ns,max_ns,errors");
         if (implementation.equals("all") || implementation.equals("ring")) {
             benchmarkImplementation("ring", messages, warmup, trials);
+        }
+        if (implementation.equals("all") || implementation.equals("ring_contended_cached")) {
+            benchmarkImplementation("ring_contended_cached", messages, warmup, trials);
+        }
+        if (implementation.equals("all") || implementation.equals("ring_offheap_cached")) {
+            benchmarkImplementation("ring_offheap_cached", messages, warmup, trials);
         }
         if (implementation.equals("all") || implementation.equals("mutex")) {
             benchmarkImplementation("mutex", messages, warmup, trials);

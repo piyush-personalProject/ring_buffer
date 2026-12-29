@@ -7,8 +7,7 @@ Runs the same protocol in each language:
   - warmup then --trials measured trials
 
 C++ uses the padded lock-free SPSC ring plus blocking/spinning mutex controls.
-Java uses a VarHandle-based padded SPSC ring plus ReentrantLock/Condition
-mutex queue. Pure Python has no lock-free primitives, so it benchmarks the
+Java uses a VarHandle-based padded SPSC ring, improved @Contended/cached-index and off-heap/cached-index rings, plus ReentrantLock/Condition mutex queue. Pure Python has no lock-free primitives, so it benchmarks the
 stdlib queue.Queue (mutex + condition variables) only.
 
 Each Java implementation runs in its own JVM so the JIT sees a monomorphic
@@ -90,15 +89,17 @@ def main():
     run_command(
         [
             args.javac,
+            "--add-exports",
+            "java.base/jdk.internal.vm.annotation=ALL-UNNAMED",
             "-d",
             java_classes,
             root / "harness" / "java" / "RingBufferBench.java",
         ],
         cwd=root,
     )
-    for implementation in ("ring", "mutex"):
+    for implementation in ("ring", "ring_contended_cached", "ring_offheap_cached", "mutex"):
         stdout = run_common(
-            [args.java, "-cp", java_classes, "RingBufferBench", "--impl", implementation],
+            [args.java, "-XX:-RestrictContended", "--add-exports", "java.base/jdk.internal.vm.annotation=ALL-UNNAMED", "-cp", java_classes, "RingBufferBench", "--impl", implementation],
             args,
         )
         rows.extend(parse_rows(stdout))
